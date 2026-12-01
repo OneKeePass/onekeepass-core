@@ -6,7 +6,7 @@
 
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::constants::entry_keyvalue_key::PASSWORD;
 use crate::constants::entry_keyvalue_key::USER_NAME;
@@ -61,9 +61,23 @@ pub struct BasicEntryCredentialInfo {
     password: Option<String>,
 }
 
+// Which of the URL matches the browser extension is offered. The user picks this in
+// the desktop app settings; mobile autofill does not use it.
+#[derive(Clone, Copy, Default, Serialize, Deserialize, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum UrlMatchRule {
+    // Only exact host matches when any enabled database has one, otherwise the
+    // matches that share the registrable domain
+    #[default]
+    PreferExactHost,
+    // Every match that shares the registrable domain, exact host matches first
+    WholeDomain,
+}
+
 pub fn find_matching_in_enabled_db_entries(
     enabled_db_keys: &Vec<String>,
     input_url: &str,
+    match_rule: UrlMatchRule,
 ) -> Result<Vec<MatchedDbEntries>> {
     let databases: Vec<_> = enabled_db_keys
         .iter()
@@ -74,10 +88,14 @@ pub fn find_matching_in_enabled_db_entries(
     // Keep related-domain fallback only when no enabled vault has an exact match,
     // so SSO flows with a different login host still work. Field source breaks ties
     // within a vault but must not discard explicit Additional URLs matches.
-    let best_host_strength = databases
-        .iter()
-        .flat_map(|db| db.entries.iter().map(|(rank, _)| rank.0))
-        .min();
+    // With WholeDomain nothing is dropped; each vault's list stays ordered by rank.
+    let best_host_strength = match match_rule {
+        UrlMatchRule::PreferExactHost => databases
+            .iter()
+            .flat_map(|db| db.entries.iter().map(|(rank, _)| rank.0))
+            .min(),
+        UrlMatchRule::WholeDomain => None,
+    };
 
     Ok(databases
         .into_iter()
@@ -87,7 +105,7 @@ pub fn find_matching_in_enabled_db_entries(
             entry_summaries: db
                 .entries
                 .into_iter()
-                .filter(|(rank, _)| Some(rank.0) == best_host_strength)
+                .filter(|(rank, _)| best_host_strength.map_or(true, |best| rank.0 == best))
                 .map(|(_, summary)| summary)
                 .collect(),
         })
@@ -188,8 +206,12 @@ mod tests {
     }
 
     fn titles(dbs: &[&TestDb], url: &str) -> Vec<String> {
+        titles_with_rule(dbs, url, UrlMatchRule::PreferExactHost)
+    }
+
+    fn titles_with_rule(dbs: &[&TestDb], url: &str, rule: UrlMatchRule) -> Vec<String> {
         let keys = dbs.iter().map(|db| db.0.clone()).collect();
-        let mut titles: Vec<_> = find_matching_in_enabled_db_entries(&keys, url)
+        let mut titles: Vec<_> = find_matching_in_enabled_db_entries(&keys, url, rule)
             .unwrap()
             .into_iter()
             .flat_map(|db| db.entry_summaries)
@@ -252,6 +274,72 @@ mod tests {
         );
         assert!(titles(&[&first, &second], "http://login.example.com/").is_empty());
         assert!(titles(&[&first, &second], "https://example.com.evil.test/").is_empty());
+    }
+
+    #[test]
+    fn www_and_bare_host_count_as_exact_match() {
+        let db = TestDb::new(&[
+            ("www", "https://www.example.com/", ""),
+            ("bare", "https://example.com/", ""),
+            ("mail", "https://mail.example.com/", ""),
+        ]);
+        assert_eq!(titles(&[&db], "https://example.com/login"), ["bare", "www"]);
+        assert_eq!(titles(&[&db], "https://www.example.com/"), ["bare", "www"]);
+        // www is only stripped as a whole leading label
+        assert_eq!(titles(&[&db], "https://mail.example.com/"), ["mail"]);
+    }
+
+    #[test]
+    fn www_rule_keeps_scheme_and_lookalike_checks() {
+        let db = TestDb::new(&[("www", "https://www.example.com/", "")]);
+        assert!(titles(&[&db], "http://example.com/").is_empty());
+        assert!(titles(&[&db], "https://www.example.com.evil.test/").is_empty());
+        assert!(titles(&[&db], "https://wwwexample.com/").is_empty());
+    }
+
+    #[test]
+    fn whole_domain_rule_keeps_every_related_match() {
+        let db = TestDb::new(&[
+            ("apex", "https://example.com/", ""),
+            ("mail", "https://mail.example.com/", ""),
+            ("admin", "https://admin.example.com/", ""),
+        ]);
+        assert_eq!(
+            titles_with_rule(&[&db], "https://mail.example.com/", UrlMatchRule::WholeDomain),
+            ["admin", "apex", "mail"]
+        );
+    }
+
+    #[test]
+    fn whole_domain_rule_orders_exact_host_first() {
+        let db = TestDb::new(&[
+            ("apex", "https://example.com/", ""),
+            ("mail", "https://mail.example.com/", ""),
+        ]);
+        let keys = vec![db.0.clone()];
+        let ordered: Vec<_> = find_matching_in_enabled_db_entries(
+            &keys,
+            "https://mail.example.com/",
+            UrlMatchRule::WholeDomain,
+        )
+        .unwrap()
+        .into_iter()
+        .flat_map(|db| db.entry_summaries)
+        .filter_map(|entry| entry.title)
+        .collect();
+        assert_eq!(ordered, ["mail", "apex"]);
+    }
+
+    #[test]
+    fn url_match_rule_serializes_as_snake_case() {
+        assert_eq!(
+            serde_json::to_string(&UrlMatchRule::PreferExactHost).unwrap(),
+            "\"prefer_exact_host\""
+        );
+        assert_eq!(
+            serde_json::from_str::<UrlMatchRule>("\"whole_domain\"").unwrap(),
+            UrlMatchRule::WholeDomain
+        );
     }
 
     #[test]

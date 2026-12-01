@@ -70,6 +70,14 @@ fn url_match_strength(input: &str, entry_field_val: &str) -> Option<MatchStrengt
     // For web requests, two hosts are the same site (weaker match) when they share a
     // registrable domain (eTLD+1) per the PSL. Non-web schemes require exact host.
     if is_web_scheme(input_url.scheme()) {
+        // Sites serve the same pages on www.example.com and example.com, and users
+        // save either form. Count the pair as exact so that preferring exact hosts
+        // never hides an entry saved with the other form.
+        if without_www(input_host) == without_www(entry_host) {
+            return Some(MatchStrength::ExactHost);
+        }
+
+
         if let (Some(input_domain), Some(entry_domain)) =
             (registrable_domain(input_host), registrable_domain(entry_host))
         {
@@ -87,6 +95,12 @@ fn url_match_strength(input: &str, entry_field_val: &str) -> Option<MatchStrengt
 // unchanged.
 fn url_matched(input: &str, entry_field_val: &str) -> bool {
     url_match_strength(input, entry_field_val).is_some()
+}
+
+// The host with one leading "www." label removed. Url::parse lowercases hosts, so
+// a case-sensitive prefix check is enough.
+fn without_www(host: &str) -> &str {
+    host.strip_prefix("www.").unwrap_or(host)
 }
 
 // http/https are the schemes where Public-Suffix registrable-domain matching is
