@@ -17,6 +17,7 @@ use crate::error::Result;
 use crate::form_data::EntrySummary;
 use crate::util;
 
+use super::autofill::EntryMatchFilter;
 use uuid::Uuid;
 
 // NOTE: To use these macros in this module, we need to import all fns used
@@ -74,14 +75,46 @@ pub enum UrlMatchRule {
     WholeDomain,
 }
 
+// Which list the browser extension asks for: the password list for a login form, or
+// the 2FA code list for a code field
+#[derive(Clone, Copy, Default, Serialize, Deserialize, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum BrowserEntryListKind {
+    // Matched entries except passkey-only ones
+    #[default]
+    Login,
+    // Matched entries that have a TOTP code to fill
+    Otp,
+}
+
+impl BrowserEntryListKind {
+    fn match_filter(self) -> EntryMatchFilter {
+        match self {
+            BrowserEntryListKind::Login => EntryMatchFilter::BrowserLogin,
+            BrowserEntryListKind::Otp => EntryMatchFilter::BrowserOtp,
+        }
+    }
+}
+
+// The current TOTP code of an entry as sent to the browser extension. The otp url and
+// its secret are never part of it
+#[derive(Serialize, Debug)]
+pub struct BrowserOtpCode {
+    token: String,
+    ttl: u64,
+    period: u64,
+}
+
 pub fn find_matching_in_enabled_db_entries(
     enabled_db_keys: &Vec<String>,
     input_url: &str,
     match_rule: UrlMatchRule,
+    list_kind: BrowserEntryListKind,
 ) -> Result<Vec<MatchedDbEntries>> {
+    let filter = list_kind.match_filter();
     let databases: Vec<_> = enabled_db_keys
         .iter()
-        .filter_map(|db_key| find_matching_entries_in_db(db_key, input_url).ok())
+        .filter_map(|db_key| find_matching_entries_in_db(db_key, input_url, filter).ok())
         .collect();
 
     // Prefer exact hosts across the whole request, not independently per vault.
@@ -134,6 +167,29 @@ pub fn basic_entry_credential_info(
     main_content_action!(db_key, action)
 }
 
+// The entry's current TOTP code for a 2FA code fill. The code comes from the same otp
+// field the entry list shows (Entry::list_otp_token_data). An error when the entry has
+// no such field, so the extension never fills an empty or guessed code
+pub fn browser_entry_current_otp(db_key: &str, entry_uuid: &Uuid) -> Result<BrowserOtpCode> {
+    let action = |k: &KeepassFile| {
+        let entry = k.root.entry_by_id(entry_uuid).ok_or_else(|| {
+            Error::NotFound(format!("No entry is found for the id {}", entry_uuid))
+        })?;
+
+        let (_field_name, data) = entry.list_otp_token_data().ok_or_else(|| {
+            Error::NotFound(format!("No one-time password is found for the entry id {}", entry_uuid))
+        })?;
+
+        Ok(BrowserOtpCode {
+            token: data.token,
+            ttl: data.ttl,
+            period: data.period,
+        })
+    };
+
+    main_content_action!(db_key, action)
+}
+
 pub fn custom_icon_for_browser_extension(
     db_key: &str,
     custom_icon_uuid: &str,
@@ -153,8 +209,12 @@ pub fn custom_icon_for_browser_extension(
 
 // Retain the shared matcher's ranks until all enabled databases are collected.
 // The browser then chooses the strongest host matches across those databases.
-fn find_matching_entries_in_db(db_key: &str, input_url: &str) -> Result<RankedDbEntries> {
-    let entries = super::autofill::find_ranked_matching_entries(db_key, input_url, false)?;
+fn find_matching_entries_in_db(
+    db_key: &str,
+    input_url: &str,
+    filter: EntryMatchFilter,
+) -> Result<RankedDbEntries> {
+    let entries = super::autofill::find_ranked_matching_entries(db_key, input_url, filter)?;
     Ok(RankedDbEntries {
         db_name: get_db_name(db_key)?,
         db_key: db_key.to_string(),
@@ -165,26 +225,41 @@ fn find_matching_entries_in_db(db_key: &str, input_url: &str) -> Result<RankedDb
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::constants::entry_keyvalue_key::{ADDITIONAL_URLS, TITLE, URL};
+    use crate::constants::entry_keyvalue_key::{
+        ADDITIONAL_URLS, KPEX_PASSKEY_CREDENTIAL_ID, OTP, TITLE, URL,
+    };
     use crate::db::KdbxFile;
-    use crate::db_content::{Entry, Group};
+    use crate::db_content::{Entry, Group, KeyValue};
 
     // Populate only the in-memory content used by matching. No passwords or disk IO.
     struct TestDb(String);
 
     impl TestDb {
         fn new(entries: &[(&str, &str, &str)]) -> Self {
+            let entries: Vec<Vec<(&str, &str)>> = entries
+                .iter()
+                .map(|(title, url, additional)| {
+                    vec![(TITLE, *title), (URL, *url), (ADDITIONAL_URLS, *additional)]
+                })
+                .collect();
+            Self::with_fields(&entries)
+        }
+
+        // One Login entry per item, each with the given field values set
+        fn with_fields(entries: &[Vec<(&str, &str)>]) -> Self {
             let key = format!("autofill-test-{}", Uuid::new_v4());
             let mut content = KeepassFile::new();
             let group = Group::new_with_id();
             let root = group.uuid;
             content.root.set_root_uuid(root);
             content.root.insert_to_all_groups(group);
-            for (title, url, additional) in entries {
+            for fields in entries {
                 let mut entry = Entry::new_login_entry(Some(&root));
-                entry.entry_field.update_value(TITLE, title);
-                entry.entry_field.update_value(URL, url);
-                entry.entry_field.update_value(ADDITIONAL_URLS, additional);
+                for (name, value) in fields {
+                    entry
+                        .entry_field
+                        .insert_key_value(KeyValue::from((*name).into(), (*value).into(), false));
+                }
                 content.insert_entry(entry).unwrap();
             }
             crate::db_service::insert_kdbx_for_test(KdbxFile {
@@ -210,8 +285,17 @@ mod tests {
     }
 
     fn titles_with_rule(dbs: &[&TestDb], url: &str, rule: UrlMatchRule) -> Vec<String> {
+        titles_of_kind(dbs, url, rule, BrowserEntryListKind::Login)
+    }
+
+    fn titles_of_kind(
+        dbs: &[&TestDb],
+        url: &str,
+        rule: UrlMatchRule,
+        kind: BrowserEntryListKind,
+    ) -> Vec<String> {
         let keys = dbs.iter().map(|db| db.0.clone()).collect();
-        let mut titles: Vec<_> = find_matching_in_enabled_db_entries(&keys, url, rule)
+        let mut titles: Vec<_> = find_matching_in_enabled_db_entries(&keys, url, rule, kind)
             .unwrap()
             .into_iter()
             .flat_map(|db| db.entry_summaries)
@@ -321,6 +405,7 @@ mod tests {
             &keys,
             "https://mail.example.com/",
             UrlMatchRule::WholeDomain,
+            BrowserEntryListKind::Login,
         )
         .unwrap()
         .into_iter()
@@ -339,6 +424,130 @@ mod tests {
         assert_eq!(
             serde_json::from_str::<UrlMatchRule>("\"whole_domain\"").unwrap(),
             UrlMatchRule::WholeDomain
+        );
+    }
+
+    const SITE: &str = "https://example.com/";
+    const TEST_OTP_URL: &str =
+        "otpauth://totp/OkpTest:alice@example.com?secret=JBSWY3DPEHPK3PXP&issuer=OkpTest";
+
+    // Entries covering the passkey and otp combinations, all for SITE
+    fn passkey_and_otp_db() -> TestDb {
+        TestDb::with_fields(&[
+            vec![
+                (TITLE, "passkey only"),
+                (URL, SITE),
+                ("UserName", "alice"),
+                (KPEX_PASSKEY_CREDENTIAL_ID, "cred-1"),
+            ],
+            vec![
+                (TITLE, "passkey and password"),
+                (URL, SITE),
+                (PASSWORD, "secret"),
+                (KPEX_PASSKEY_CREDENTIAL_ID, "cred-2"),
+            ],
+            vec![(TITLE, "username only"), (URL, SITE), ("UserName", "bob")],
+            vec![
+                (TITLE, "password and otp"),
+                (URL, SITE),
+                (PASSWORD, "secret"),
+                (OTP, TEST_OTP_URL),
+            ],
+        ])
+    }
+
+    fn entry_uuid_by_title(db: &TestDb, title: &str) -> Uuid {
+        let keys = vec![db.0.clone()];
+        find_matching_in_enabled_db_entries(
+            &keys,
+            SITE,
+            UrlMatchRule::WholeDomain,
+            BrowserEntryListKind::Login,
+        )
+        .unwrap()
+        .into_iter()
+        .flat_map(|db| db.entry_summaries)
+        .find(|e| e.title.as_deref() == Some(title))
+        .map(|e| Uuid::parse_str(&e.uuid).unwrap())
+        .unwrap()
+    }
+
+    #[test]
+    fn login_list_leaves_out_passkey_only_entries() {
+        let db = passkey_and_otp_db();
+        assert_eq!(
+            titles(&[&db], SITE),
+            ["passkey and password", "password and otp", "username only"]
+        );
+    }
+
+    #[test]
+    fn otp_list_has_only_entries_with_a_code() {
+        let db = passkey_and_otp_db();
+        assert_eq!(
+            titles_of_kind(
+                &[&db],
+                SITE,
+                UrlMatchRule::PreferExactHost,
+                BrowserEntryListKind::Otp
+            ),
+            ["password and otp"]
+        );
+    }
+
+    #[test]
+    fn mobile_matching_still_lists_passkey_only_entries() {
+        let db = passkey_and_otp_db();
+        let mut titles: Vec<_> = crate::db_service::autofill::find_matching_entries(&db.0, SITE, false)
+            .unwrap()
+            .into_iter()
+            .filter_map(|e| e.title)
+            .collect();
+        titles.sort();
+        assert_eq!(
+            titles,
+            [
+                "passkey and password",
+                "passkey only",
+                "password and otp",
+                "username only"
+            ]
+        );
+    }
+
+    #[test]
+    fn current_otp_is_returned_without_the_secret() {
+        let db = passkey_and_otp_db();
+        let uuid = entry_uuid_by_title(&db, "password and otp");
+        let code = browser_entry_current_otp(&db.0, &uuid).unwrap();
+        assert_eq!(code.token.len(), 6);
+        assert!(code.token.chars().all(|c| c.is_ascii_digit()));
+        assert_eq!(code.period, 30);
+        assert!(code.ttl >= 1 && code.ttl <= 30);
+
+        let json = serde_json::to_string(&code).unwrap();
+        assert!(!json.contains("JBSWY3DPEHPK3PXP"));
+        assert!(!json.contains("otpauth"));
+        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let mut keys: Vec<_> = value.as_object().unwrap().keys().cloned().collect();
+        keys.sort();
+        assert_eq!(keys, ["period", "token", "ttl"]);
+    }
+
+    #[test]
+    fn current_otp_is_an_error_without_an_otp_field() {
+        let db = passkey_and_otp_db();
+        let uuid = entry_uuid_by_title(&db, "username only");
+        assert!(browser_entry_current_otp(&db.0, &uuid).is_err());
+        assert!(browser_entry_current_otp(&db.0, &Uuid::new_v4()).is_err());
+    }
+
+    #[test]
+    fn list_kind_defaults_to_login_and_serializes_as_snake_case() {
+        assert_eq!(BrowserEntryListKind::default(), BrowserEntryListKind::Login);
+        assert_eq!(
+            serde_json::from_str::<BrowserEntryListKind>("\"otp\"").unwrap(),
+            BrowserEntryListKind::Otp
         );
     }
 

@@ -11,7 +11,9 @@ use serde::{Deserialize, Serialize};
 use url::Url;
 use uuid::Uuid;
 
-use crate::constants::entry_keyvalue_key::{ADDITIONAL_URLS, NOTES, OTP, TITLE, URL, USER_NAME};
+use crate::constants::entry_keyvalue_key::{
+    ADDITIONAL_URLS, NOTES, OTP, PASSWORD, TITLE, URL, USER_NAME,
+};
 use crate::db_content::{Entry, KeepassFile, OtpData};
 use crate::db_service::{call_kdbx_context_mut_action, call_main_content_action, KdbxContext};
 use crate::error::Result;
@@ -267,12 +269,49 @@ pub fn find_matching_entries(
     input_url: &str,
     require_otp: bool,
 ) -> Result<Vec<EntrySummary>> {
-    Ok(
-        find_ranked_matching_entries(db_key, input_url, require_otp)?
-            .into_iter()
-            .map(|(_, summary)| summary)
-            .collect(),
-    )
+    let filter = if require_otp {
+        EntryMatchFilter::RequireOtp
+    } else {
+        EntryMatchFilter::Any
+    };
+    Ok(find_ranked_matching_entries(db_key, input_url, filter)?
+        .into_iter()
+        .map(|(_, summary)| summary)
+        .collect())
+}
+
+// Which of the url-matched entries a caller is offered
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum EntryMatchFilter {
+    // Mobile login list: every matched entry
+    Any,
+    // Mobile TOTP list: only entries with a usable standard `otp` field
+    RequireOtp,
+    // Browser password list: leaves out passkey-only entries, as picking one fills nothing
+    BrowserLogin,
+    // Browser 2FA code list: only entries that show a code on the entry list row
+    BrowserOtp,
+}
+
+impl EntryMatchFilter {
+    fn accepts(self, entry: &Entry) -> bool {
+        match self {
+            EntryMatchFilter::Any => true,
+            EntryMatchFilter::RequireOtp => has_usable_otp_field(entry),
+            EntryMatchFilter::BrowserLogin => !is_passkey_only(entry),
+            EntryMatchFilter::BrowserOtp => entry.list_otp_token_data().is_some(),
+        }
+    }
+}
+
+// An entry that holds a passkey and no password. An entry with a passkey and a password
+// can still sign in with the password, and an entry without a passkey is a normal login
+// whatever its password
+fn is_passkey_only(entry: &Entry) -> bool {
+    entry.has_passkey()
+        && entry
+            .find_kv_field_value(PASSWORD)
+            .map_or(true, |p| p.is_empty())
 }
 
 // Keep the host/field rank available to the browser's cross-database selection.
@@ -282,7 +321,7 @@ pub(super) type RankedEntrySummary = ((u8, u8), EntrySummary);
 pub(super) fn find_ranked_matching_entries(
     db_key: &str,
     input_url: &str,
-    require_otp: bool,
+    filter: EntryMatchFilter,
 ) -> Result<Vec<RankedEntrySummary>> {
     main_content_action!(db_key, |k: &KeepassFile| {
         // (rank, summary) pairs; rank = (host strength, field source), smaller = better.
@@ -295,8 +334,7 @@ pub(super) fn find_ranked_matching_entries(
                     return None;
                 }
 
-                // TOTP autofill offers only entries it can actually generate a code from.
-                if require_otp && !has_usable_otp_field(e) {
+                if !filter.accepts(e) {
                     return None;
                 }
 
