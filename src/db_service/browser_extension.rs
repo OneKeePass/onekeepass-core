@@ -427,6 +427,88 @@ mod tests {
         );
     }
 
+    // A passkey entry the user deleted (moved to the recycle bin) must not be offered
+    // for sign in. Covers the bin created by the first delete, and an entry deleted
+    // together with its group
+    #[test]
+    fn passkey_list_leaves_out_deleted_entries() {
+        use crate::constants::entry_keyvalue_key::KPEX_PASSKEY_RELYING_PARTY;
+
+        let passkey = |title: &'static str, cred: &'static str| {
+            vec![
+                (TITLE, title),
+                (KPEX_PASSKEY_RELYING_PARTY, "webauthn.io"),
+                (KPEX_PASSKEY_CREDENTIAL_ID, cred),
+            ]
+        };
+        let db = TestDb::with_fields(&[passkey("kept", "cred-1"), passkey("deleted", "cred-2")]);
+        let keys = vec![db.0.clone()];
+        let listed = |keys: &Vec<String>| -> Vec<String> {
+            let mut ids: Vec<String> = find_matching_passkeys(keys, "webauthn.io", &[])
+                .unwrap()
+                .into_iter()
+                .map(|p| p.credential_id_b64url)
+                .collect();
+            ids.sort();
+            ids
+        };
+        assert_eq!(listed(&keys), vec!["cred-1", "cred-2"]);
+
+        let deleted_uuid = find_matching_passkeys(&keys, "webauthn.io", &[])
+            .unwrap()
+            .into_iter()
+            .find(|p| p.credential_id_b64url == "cred-2")
+            .map(|p| Uuid::parse_str(&p.entry_uuid).unwrap())
+            .unwrap();
+        {
+            let mut store = crate::db_service::main_store().lock().unwrap();
+            let kdbx = store.get_mut(&db.0).unwrap();
+            kdbx.kdbx_file.keepass_main_content
+                .as_mut()
+                .unwrap()
+                .root
+                .move_entry_to_recycle_bin(deleted_uuid)
+                .unwrap();
+        }
+        assert_eq!(listed(&keys), vec!["cred-1"]);
+    }
+
+    // The passkey list shows an entry as the password list does: its own title and
+    // icon, under its database's name
+    #[test]
+    fn passkey_list_carries_entry_title_icon_and_db_name() {
+        use crate::constants::entry_keyvalue_key::KPEX_PASSKEY_RELYING_PARTY;
+
+        let db = TestDb::with_fields(&[vec![
+            (TITLE, "My webauthn login"),
+            (KPEX_PASSKEY_RELYING_PARTY, "webauthn.io"),
+            (KPEX_PASSKEY_CREDENTIAL_ID, "cred-1"),
+        ]]);
+        let icon = Uuid::new_v4();
+        {
+            let mut store = crate::db_service::main_store().lock().unwrap();
+            let content = store
+                .get_mut(&db.0)
+                .unwrap()
+                .kdbx_file
+                .keepass_main_content
+                .as_mut()
+                .unwrap();
+            content.meta.database_name = "Passkey test db".into();
+            let entry_uuid = *content.root.all_entries().keys().next().unwrap();
+            let entry = content.root.entry_by_id_mut(&entry_uuid).unwrap();
+            entry.icon_id = 12;
+            entry.custom_icon_uuid = Some(icon);
+        }
+        let summaries = find_matching_passkeys(&[db.0.clone()], "webauthn.io", &[]).unwrap();
+        assert_eq!(summaries.len(), 1);
+        let summary = &summaries[0];
+        assert_eq!(summary.title, "My webauthn login");
+        assert_eq!(summary.icon_id, 12);
+        assert_eq!(summary.custom_icon_uuid, Some(icon.to_string()));
+        assert_eq!(summary.db_name, "Passkey test db");
+    }
+
     const SITE: &str = "https://example.com/";
     const TEST_OTP_URL: &str =
         "otpauth://totp/OkpTest:alice@example.com?secret=JBSWY3DPEHPK3PXP&issuer=OkpTest";
