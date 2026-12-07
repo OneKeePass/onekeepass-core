@@ -54,6 +54,38 @@ pub struct PasskeySummary {
     pub rp_id: String,
     pub username: String,
     pub user_handle_b64url: String,
+    // The entry's own title, icon and database name, so a selection popup can show
+    // the entry as the password list does. The title may be empty
+    pub title: String,
+    pub icon_id: i32,
+    pub custom_icon_uuid: Option<String>,
+    pub db_name: String,
+}
+
+// The summary of a Login entry that holds a passkey. None when the entry has no
+// relying party or credential id
+fn passkey_summary(entry: &Entry, db_key: &str, db_name: &str) -> Option<PasskeySummary> {
+    if !is_login_type_entry(entry) {
+        return None;
+    }
+    let rp_id = non_empty_kv_value(entry, KPEX_PASSKEY_RELYING_PARTY)?;
+    let credential_id_b64url = non_empty_kv_value(entry, KPEX_PASSKEY_CREDENTIAL_ID)?;
+    Some(PasskeySummary {
+        entry_uuid: entry.get_uuid().to_string(),
+        db_key: db_key.to_string(),
+        credential_id_b64url,
+        rp_id,
+        username: entry
+            .find_kv_field_value(KPEX_PASSKEY_USERNAME)
+            .unwrap_or_default(),
+        user_handle_b64url: entry
+            .find_kv_field_value(KPEX_PASSKEY_USER_HANDLE)
+            .unwrap_or_default(),
+        title: entry.find_kv_field_value(TITLE).unwrap_or_default(),
+        icon_id: entry.icon_id,
+        custom_icon_uuid: entry.custom_icon_uuid.map(|u| u.to_string()),
+        db_name: db_name.to_string(),
+    })
 }
 
 // Describes where (and how) to persist a newly created passkey.
@@ -343,36 +375,15 @@ pub fn find_matching_passkeys(
 
     for db_key in enabled_db_keys {
         let action = |k: &KeepassFile| {
+            let db_name = k.meta.database_name().clone();
             let matches: Vec<PasskeySummary> = k
                 .collect_all_active_entries()
                 .into_iter()
-                .filter_map(|entry| {
-                    if !is_login_type_entry(entry) {
-                        return None;
-                    }
-                    let stored_rp_id = non_empty_kv_value(entry, KPEX_PASSKEY_RELYING_PARTY)?;
-                    if stored_rp_id != rp_id {
-                        return None;
-                    }
-                    let cred_id = non_empty_kv_value(entry, KPEX_PASSKEY_CREDENTIAL_ID)?;
-                    if !allow_credential_ids.is_empty() && !allow_credential_ids.contains(&cred_id)
-                    {
-                        return None;
-                    }
-                    let username = entry
-                        .find_kv_field_value(KPEX_PASSKEY_USERNAME)
-                        .unwrap_or_default();
-                    let user_handle = entry
-                        .find_kv_field_value(KPEX_PASSKEY_USER_HANDLE)
-                        .unwrap_or_default();
-                    Some(PasskeySummary {
-                        entry_uuid: entry.get_uuid().to_string(),
-                        db_key: db_key.clone(),
-                        credential_id_b64url: cred_id,
-                        rp_id: stored_rp_id,
-                        username,
-                        user_handle_b64url: user_handle,
-                    })
+                .filter_map(|entry| passkey_summary(entry, db_key, &db_name))
+                .filter(|summary| {
+                    summary.rp_id == rp_id
+                        && (allow_credential_ids.is_empty()
+                            || allow_credential_ids.contains(&summary.credential_id_b64url))
                 })
                 .collect();
             Ok(matches)
@@ -391,30 +402,11 @@ pub fn get_all_passkeys(db_keys: &[String]) -> Result<Vec<PasskeySummary>> {
     let mut summaries = Vec::new();
     for db_key in db_keys {
         let action = |k: &KeepassFile| {
+            let db_name = k.meta.database_name().clone();
             let matches: Vec<PasskeySummary> = k
                 .collect_all_active_entries()
                 .into_iter()
-                .filter_map(|entry| {
-                    if !is_login_type_entry(entry) {
-                        return None;
-                    }
-                    let rp_id = non_empty_kv_value(entry, KPEX_PASSKEY_RELYING_PARTY)?;
-                    let cred_id = non_empty_kv_value(entry, KPEX_PASSKEY_CREDENTIAL_ID)?;
-                    let username = entry
-                        .find_kv_field_value(KPEX_PASSKEY_USERNAME)
-                        .unwrap_or_default();
-                    let user_handle = entry
-                        .find_kv_field_value(KPEX_PASSKEY_USER_HANDLE)
-                        .unwrap_or_default();
-                    Some(PasskeySummary {
-                        entry_uuid: entry.get_uuid().to_string(),
-                        db_key: db_key.clone(),
-                        credential_id_b64url: cred_id,
-                        rp_id,
-                        username,
-                        user_handle_b64url: user_handle,
-                    })
-                })
+                .filter_map(|entry| passkey_summary(entry, db_key, &db_name))
                 .collect();
             Ok(matches)
         };
